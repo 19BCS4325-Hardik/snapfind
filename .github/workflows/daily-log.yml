@@ -1,0 +1,44 @@
+name: Daily log
+
+on:
+  schedule:
+    # GitHub cron is UTC. 08:00 UTC = 10:00 Berlin in summer, 09:00 UTC = 10:00 in winter;
+    # scripts/daily_check.py only commits once per day, at or after 10:00 Berlin time.
+    - cron: "0 8 * * *"
+    - cron: "0 9 * * *"
+  workflow_dispatch: # "Run workflow" button in the Actions tab
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-log
+  cancel-in-progress: false
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run daily check
+        id: check
+        env:
+          DAILY_TZ: Europe/Berlin
+          DAILY_HOUR: "10"
+          DAILY_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: python scripts/daily_check.py >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          # The noreply address belongs to the account, so these commits count on the contribution graph.
+          git config user.name "Hardik Chauhan"
+          git config user.email "54958082+19BCS4325-Hardik@users.noreply.github.com"
+          git add docs/daily-log.md
+          git commit -m "Daily log: $(TZ=Europe/Berlin date +%F)"
+          git push
