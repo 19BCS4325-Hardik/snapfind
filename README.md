@@ -7,6 +7,7 @@ Everything runs locally and for free: there are no API keys or cloud services, a
 - **Visual search** uses the open CLIP model (ViT-B-32, `laion2b_s34b_b79k`) on Apple Silicon's GPU (MPS) or the CPU. You can search with descriptions like "a dog on a beach" or "bar chart".
 - **Hybrid ranking:** both scores are combined into one list. Images that match on both text and visuals rank highest.
 - **Auto-indexing:** new screenshots are picked up within a few seconds while SnapFind is running.
+- **You choose the scope:** screenshots only, specific folders (with or without their subfolders), or your whole Mac.
 
 ## Requirements
 
@@ -34,9 +35,20 @@ or run `./run.sh`. Both open http://localhost:8000 in your browser.
 
 Options: `--port 8001` uses a different port, and `--no-browser` stops it from opening a browser tab.
 
-On the first run SnapFind scans the default folders, `~/Desktop`, `~/Downloads` and `~/Pictures/Screenshots`.
-Indexing runs in the background, and the status line at the top shows how far it has got.
-Roughly, it handles 2–10 images per second on Apple Silicon, depending on image size.
+### First run: choose what to search
+
+The first time you open SnapFind, it asks what to index and shows how many images each choice would add and roughly how long that would take:
+
+| Choice | What gets indexed |
+|---|---|
+| **Screenshots only** | The folder your Mac saves screenshots to (Desktop unless you changed it), top level only |
+| **Choose folders** | Only the folders you pick. Use **Choose folder…** for the Finder picker, or type a path. Each folder has an **include subfolders** switch. |
+| **Whole Mac** | Every image in your home folder, skipping `~/Library`, hidden folders, apps and the Photos library |
+
+Nothing is indexed until you click **Start indexing**. Indexing then runs in the background, and the status line at the top shows how far it has got.
+Roughly, it handles 2–10 images per second on Apple Silicon, so 1,000 images takes a few minutes.
+
+Tip: Downloads often holds code projects and datasets with thousands of images. Add it with **include subfolders** turned off to index only the files saved directly in it.
 
 > **macOS permissions:** the first time SnapFind reads Desktop or Downloads, macOS may ask whether
 > Terminal (or your IDE) can access that folder. Click **Allow**. If you clicked "Don't Allow" earlier, turn the
@@ -47,7 +59,7 @@ Roughly, it handles 2–10 images per second on Apple Silicon, depending on imag
 - Type in the search box. Results update as you type, and the last word matches as a prefix.
 - Each result has a badge showing why it matched: **text**, **visual** or **text + visual**. Matched words in the OCR text are highlighted.
 - Click a thumbnail or **Open** to open the file in Preview. **Show in Finder** reveals the file in Finder.
-- **Settings** (top right) lets you add or remove folders. You can also **scan for changes**, which only processes new or changed files, or **re-index everything**.
+- **Settings** (top right) lets you add or remove folders, and turn **include subfolders** on or off for each one. When you remove a folder or narrow its scope, its queued work is dropped right away and its images leave the index. Settings also has **Scan for changes**, which only processes new or changed files, **Re-index everything**, and **Run setup again**.
 - With an empty search box, SnapFind shows the most recent images.
 
 ## Where data is stored
@@ -58,7 +70,7 @@ Everything lives in `~/.snapfind/`:
 |---|---|
 | `snapfind.db` | SQLite database: paths, dates, OCR text (FTS5) and CLIP vectors (float32 BLOBs) |
 | `thumbs/` | Cached thumbnails |
-| `config.json` | Your folder list |
+| `config.json` | Your folders and whether each one includes subfolders |
 
 Set `SNAPFIND_HOME=/some/dir` to use a different location. To start over, delete `~/.snapfind`.
 Your image files are never modified.
@@ -66,7 +78,7 @@ Your image files are never modified.
 ## What gets indexed
 
 - File types: `png jpg jpeg heic heif webp gif bmp tif tiff`.
-- Folders are scanned recursively. Hidden folders, `.app` bundles, the Photos library package and `node_modules` are skipped.
+- Only the folders you chose are scanned, along with their subfolders if **include subfolders** is on. Hidden folders, `~/Library`, `.app` bundles, the Photos library package, `node_modules` and virtualenvs are always skipped.
 - Files over 80 MB and images smaller than 48 px are skipped.
 - A file is processed again only if its modified time or size changes. Deleted files drop out of the index automatically.
 
@@ -94,7 +106,7 @@ snapfind/
   watcher.py      watchdog: index new or renamed screenshots
   search.py       hybrid ranking (bm25 and cosine similarity) and highlighted snippets
   server.py       FastAPI routes
-  static/         index.html (search), settings.html, app.css
+  static/         index.html (search), setup.html (first run), settings.html, app.css
 tests/
   make_samples.py, test_smoke.py
 ```

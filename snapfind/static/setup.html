@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SnapFind · Setup</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <div class="brand">SnapFind</div>
+    <div class="spacer"></div>
+  </header>
+  <main class="settings">
+    <h1 class="setup-title">What should SnapFind search?</h1>
+    <p class="hint">Pick where your images are. You can change this later in Settings.
+      Indexing runs at about 5 images per second, so smaller choices are ready sooner.</p>
+
+    <div class="choice panel">
+      <input type="radio" name="mode" value="screenshots" checked>
+      <div class="body">
+        <div class="title">Screenshots only</div>
+        <div class="desc">The folder where your Mac saves screenshots: <code id="ssDir">…</code> (top level only).</div>
+        <div class="count" id="countScreenshots"></div>
+      </div>
+    </div>
+
+    <div class="choice panel">
+      <input type="radio" name="mode" value="folders">
+      <div class="body">
+        <div class="title">Choose folders</div>
+        <div class="desc">Only the folders you pick. For each one, decide whether to include its subfolders.</div>
+        <div id="chosen"></div>
+        <div class="chips" id="chips"></div>
+        <div class="add">
+          <button type="button" id="pick">Choose folder…</button>
+          <input id="pathInput" placeholder="or type a path, e.g. ~/Documents/Scans" autocomplete="off">
+          <button type="button" id="addPath">Add</button>
+        </div>
+        <div class="count" id="countFolders"></div>
+      </div>
+    </div>
+
+    <div class="choice panel">
+      <input type="radio" name="mode" value="home">
+      <div class="body">
+        <div class="title">Whole Mac</div>
+        <div class="desc">Every image in your home folder <code id="homeDir">…</code> and all its subfolders.
+          System and app data (Library, hidden folders, apps, the Photos library) are skipped.</div>
+        <div class="count" id="countHome"></div>
+      </div>
+    </div>
+
+    <div class="err" id="err"></div>
+    <div class="actions" style="justify-content:flex-end; margin-top: 8px">
+      <a href="/" class="btn" id="cancel" style="display:none">Cancel</a>
+      <button class="primary big" id="start">Start indexing</button>
+    </div>
+  </main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const RATE = 5; // images per second, rough
+let sugg = null, chosen = []; // chosen: [{path, recursive, count, capped}]
+const counts = {}; // cache "path|recursive" -> {count, capped}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}
+function short(p) { return sugg && p.startsWith(sugg.home) ? "~" + p.slice(sugg.home.length) : p; }
+function duration(n) {
+  const s = n / RATE;
+  if (s < 90) return "under 2 minutes";
+  if (s < 3600) return `about ${Math.round(s / 60)} minutes`;
+  return `about ${(s / 3600).toFixed(1)} hours`;
+}
+function describe(c) {
+  if (!c) return "counting…";
+  const n = c.count.toLocaleString() + (c.capped ? "+" : "");
+  return `${n} images · ${c.count ? duration(c.count) : "nothing to index"}`;
+}
+async function estimate(path, recursive) {
+  const key = path + "|" + recursive;
+  if (!counts[key]) counts[key] = api("GET", `/api/estimate?path=${encodeURIComponent(path)}&recursive=${recursive}`);
+  return counts[key];
+}
+
+function renderChosen() {
+  $("#chosen").innerHTML = chosen.map((f, i) => `
+    <div class="folder">
+      <div class="p">${esc(short(f.path))}<div class="sub">${describe(f.c)}</div></div>
+      <label class="toggle"><input type="checkbox" data-i="${i}" ${f.recursive ? "checked" : ""}> include subfolders</label>
+      <button type="button" data-rm="${i}">Remove</button>
+    </div>`).join("") || '<div class="hint">No folders chosen yet.</div>';
+  const total = chosen.reduce((a, f) => a + (f.c ? f.c.count : 0), 0);
+  $("#countFolders").textContent = chosen.length ? (chosen.every((f) => f.c) ? "Total: " + describe({ count: total }) : "counting…") : "";
+  const chosenPaths = new Set(chosen.map((f) => f.path));
+  $("#chips").innerHTML = (sugg ? sugg.common : []).filter((p) => !chosenPaths.has(p))
+    .map((p) => `<button type="button" class="chip" data-add="${esc(p)}">+ ${esc(short(p))}</button>`).join("");
+}
+async function refreshCount(f) {
+  f.c = null; renderChosen();
+  try { f.c = await estimate(f.path, f.recursive); } catch (e) { f.c = { count: 0 }; $("#err").textContent = e.message; }
+  renderChosen();
+}
+async function addFolder(path, recursive = true) {
+  $("#err").textContent = "";
+  try {
+    const c = await estimate(path, recursive);           // also validates and normalises the path
+    if (chosen.some((f) => f.path === c.path)) return;
+    const f = { path: c.path, recursive, c };
+    chosen.push(f);
+    document.querySelector('input[value="folders"]').checked = true;
+    renderChosen();
+  } catch (e) { $("#err").textContent = e.message; }
+}
+
+$("#chosen").addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-rm]");
+  if (rm) { e.preventDefault(); chosen.splice(+rm.dataset.rm, 1); renderChosen(); }
+});
+$("#chosen").addEventListener("change", (e) => {
+  if (e.target.dataset.i === undefined) return;
+  const f = chosen[+e.target.dataset.i]; f.recursive = e.target.checked; refreshCount(f);
+});
+$("#chips").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-add]"); if (b) { e.preventDefault(); addFolder(b.dataset.add); }
+});
+$("#pick").onclick = async (e) => {
+  e.preventDefault();
+  $("#pick").textContent = "Waiting for Finder…";
+  try { const r = await api("POST", "/api/pick-folder"); if (r.path) await addFolder(r.path); }
+  catch (err) { $("#err").textContent = err.message; }
+  $("#pick").textContent = "Choose folder…";
+};
+$("#addPath").onclick = (e) => { e.preventDefault(); const v = $("#pathInput").value.trim(); if (v) { addFolder(v); $("#pathInput").value = ""; } };
+$("#pathInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("#addPath").click(); } });
+
+document.querySelectorAll(".choice").forEach((card) => card.addEventListener("click", (e) => {
+  if (e.target.closest("button, input, a")) return;  // let controls inside the card work normally
+  const r = card.querySelector('input[name="mode"]');
+  if (!r.checked) { r.checked = true; r.dispatchEvent(new Event("change")); }
+}));
+document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", () => {
+  if (r.checked && r.value === "home" && !$("#countHome").textContent)
+    { $("#countHome").textContent = "counting (this can take a few seconds)…";
+      estimate(sugg.home, true).then((c) => $("#countHome").textContent = describe(c)); }
+}));
+
+$("#start").onclick = async () => {
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  let folders;
+  if (mode === "screenshots") folders = [{ path: sugg.screenshots, recursive: false }];
+  else if (mode === "home") folders = [{ path: sugg.home, recursive: true }];
+  else folders = chosen.map((f) => ({ path: f.path, recursive: f.recursive }));
+  if (!folders.length) { $("#err").textContent = "Choose at least one folder."; return; }
+  if (mode === "home" && !confirm("Index every image in your home folder? This can take a long time.")) return;
+  try { await api("POST", "/api/setup", { folders }); location.href = "/"; }
+  catch (e) { $("#err").textContent = e.message; }
+};
+
+(async () => {
+  sugg = await api("GET", "/api/suggestions");
+  const status = await api("GET", "/api/status");
+  $("#ssDir").textContent = short(sugg.screenshots);
+  $("#homeDir").textContent = "~";
+  estimate(sugg.screenshots, false).then((c) => $("#countScreenshots").textContent = describe(c));
+  if (status.setup_done) $("#cancel").style.display = "";
+  // Coming back from Settings: start from the current folders.
+  if (status.folders.length) {
+    chosen = status.folders.map((f) => ({ path: f.path, recursive: f.recursive, c: null }));
+    document.querySelector('input[value="folders"]').checked = true;
+    renderChosen();
+    chosen.forEach(refreshCount);
+  } else renderChosen();
+})();
+</script>
+</body>
+</html>

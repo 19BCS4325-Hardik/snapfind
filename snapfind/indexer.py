@@ -55,15 +55,36 @@ def load_image(path: str) -> Image.Image:
     return img
 
 
-def iter_images(folder: str):
-    root = Path(folder)
-    if not root.is_dir():
+def iter_images(folder: str, recursive: bool = True):
+    """Yield image paths in folder; only its top level unless recursive."""
+    if not os.path.isdir(folder):
         return
-    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
-        dirnames[:] = [d for d in dirnames if not config.skip_dir(d)]
+    if not recursive:
+        try:
+            with os.scandir(folder) as it:
+                for e in it:
+                    if config.is_image(e.name) and e.is_file():
+                        yield e.path
+        except OSError:
+            return
+        return
+    folder_skipped = config.skip_path(folder)
+    for dirpath, dirnames, filenames in os.walk(folder, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames if not config.skip_dir(d)
+                       and (folder_skipped or not config.skip_path(os.path.join(dirpath, d)))]
         for name in filenames:
             if config.is_image(name):
                 yield os.path.join(dirpath, name)
+
+
+def count_images(folder: str, recursive: bool = True, limit: int = 200_000) -> dict:
+    """Count images a folder would add (stops at limit so huge trees answer quickly)."""
+    n = 0
+    for _ in iter_images(config.normalize_folder(folder), recursive):
+        n += 1
+        if n >= limit:
+            return {"count": n, "capped": True}
+    return {"count": n, "capped": False}
 
 
 class Indexer:
@@ -79,6 +100,11 @@ class Indexer:
 
     # ---- public API -------------------------------------------------------------
     def start(self):
+        if self._thread.is_alive():
+            return
+        self._stop.clear()
+        if self._thread.ident is not None:  # was started and stopped before
+            self._thread = threading.Thread(target=self._run, name="snapfind-indexer", daemon=True)
         self._thread.start()
 
     def stop(self):
@@ -95,19 +121,43 @@ class Indexer:
     def queue_size(self) -> int:
         return len(self.pending)
 
-    def scan(self, folders=None, force: bool = False) -> dict:
-        """Walk folders, enqueue new/changed images, and drop index entries for files that are gone."""
-        with self._scan_lock:
-            return self._scan(folders, force)
+    def purge_unwatched(self) -> int:
+        """Drop queued files that are no longer in a watched folder (after a folder is removed)."""
+        entries = config.folder_entries()
+        keep, dropped = [], 0
+        while True:
+            try:
+                item = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if config.is_watched(item[0], entries):
+                keep.append(item)
+            else:
+                dropped += 1
+        with self._pending_lock:
+            self.pending = {p for p, _ in keep} | ({self.stats["current"]} if self.stats["current"] else set())
+        for item in keep:
+            self.q.put(item)
+        if dropped:
+            log.info("Dropped %d queued files outside the watched folders", dropped)
+        return dropped
 
-    def _scan(self, folders, force) -> dict:
-        folders = [config.normalize_folder(f) for f in (folders or config.folders())]
+    def scan(self, entries=None, force: bool = False) -> dict:
+        """Walk folders, enqueue new/changed images, and drop index entries that should no longer be there.
+
+        entries: list of {"path", "recursive"} to walk; default is every configured folder.
+        """
+        with self._scan_lock:
+            return self._scan(entries, force)
+
+    def _scan(self, entries, force) -> dict:
+        entries = entries if entries is not None else config.folder_entries()
         self.stats["scanning"] = True
         try:
             known = db.all_paths()
             seen, queued = set(), 0
-            for folder in folders:
-                for path in iter_images(folder):
+            for entry in entries:
+                for path in iter_images(config.normalize_folder(entry["path"]), entry.get("recursive", True)):
                     seen.add(path)
                     try:
                         mtime, size, _ = file_state(path)
@@ -116,10 +166,11 @@ class Indexer:
                     if force or known.get(path) != (mtime, size):
                         self.enqueue(path, force)
                         queued += 1
-            # Remove entries whose file was deleted, or that are no longer under any watched folder.
+            # Remove entries whose file was deleted, or that the folder settings no longer cover.
             # Check against *all* configured folders: a scan of one new folder must not drop the others.
-            watched = [config.normalize_folder(f) for f in config.folders()]
-            gone = [p for p in known if p not in seen and (not os.path.exists(p) or not _under(p, watched))]
+            all_entries = config.folder_entries()
+            gone = [p for p in known if p not in seen
+                    and (not os.path.exists(p) or not config.is_watched(p, all_entries))]
             removed = db.delete_paths(gone)
             self.stats["last_scan"] = time.time()
             log.info("Scan done: %d queued, %d removed, %d known", queued, removed, len(known))
@@ -127,8 +178,8 @@ class Indexer:
         finally:
             self.stats["scanning"] = False
 
-    def scan_async(self, folders=None, force=False):
-        threading.Thread(target=self.scan, args=(folders, force), daemon=True).start()
+    def scan_async(self, entries=None, force=False):
+        threading.Thread(target=self.scan, args=(entries, force), daemon=True).start()
 
     def index_now(self, path: str) -> bool:
         """Synchronously index one file (used by tests and the worker)."""
@@ -157,7 +208,12 @@ class Indexer:
 
     def _process(self, batch) -> int:
         items = []  # (path, mtime, size, taken, img, text)
+        entries = config.folder_entries()
         for path, force in batch:
+            if not config.is_watched(path, entries):  # folder was removed or narrowed since queueing
+                if db.get_state(path):
+                    db.delete_paths([path])
+                continue
             self.stats["current"] = path
             try:
                 if not os.path.isfile(path):
@@ -190,14 +246,16 @@ class Indexer:
             return 0
         vecs = clip_model.embed_images([it[4] for it in items])
         now = time.time()
+        entries = config.folder_entries()  # folders may have changed while OCR was running
+        saved = 0
         for i, (path, mtime, size, taken, img, text) in enumerate(items):
+            if not config.is_watched(path, entries):
+                continue
             vec = vecs[i] if vecs is not None else None
             db.upsert(path, mtime, size, taken, img.width, img.height, text, vec, Path(path).name, now)
             self.stats["indexed"] += 1
+            saved += 1
             log.info("Indexed %s (%d chars of text)", path, len(text))
         self.stats["current"] = None
-        return len(items)
+        return saved
 
-
-def _under(path: str, folders) -> bool:
-    return any(path == f or path.startswith(f.rstrip(os.sep) + os.sep) for f in folders)

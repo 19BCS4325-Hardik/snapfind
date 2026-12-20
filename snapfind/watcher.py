@@ -11,12 +11,12 @@ log = logging.getLogger("snapfind.watcher")
 
 
 class _Handler(FileSystemEventHandler):
-    def __init__(self, indexer, root):
+    def __init__(self, indexer, entry):
         self.indexer = indexer
-        self.root = root
+        self.entry = entry
 
     def _want(self, path: str) -> bool:
-        return config.is_image(path) and not config.in_skipped_dir(path, self.root)
+        return config.is_image(path) and config.matches_entry(os.path.abspath(path), self.entry)
 
     def on_created(self, event):
         if not event.is_directory and self._want(event.src_path):
@@ -44,15 +44,18 @@ class Watcher:
         self.indexer = indexer
         self.observer = None
 
-    def start(self, folders=None):
+    def start(self, entries=None):
+        """entries: list of {"path", "recursive"}; plain path strings are treated as recursive."""
         self.stop()
         self.observer = Observer()
-        for f in folders or config.folders():
-            if os.path.isdir(f):
-                self.observer.schedule(_Handler(self.indexer, f), f, recursive=True)
-                log.info("Watching %s", f)
+        for e in entries if entries is not None else config.folder_entries():
+            if isinstance(e, str):
+                e = {"path": config.normalize_folder(e), "recursive": True}
+            if os.path.isdir(e["path"]):
+                self.observer.schedule(_Handler(self.indexer, e), e["path"], recursive=e["recursive"])
+                log.info("Watching %s%s", e["path"], "" if e["recursive"] else " (top level only)")
             else:
-                log.warning("Folder not found, not watching: %s", f)
+                log.warning("Folder not found, not watching: %s", e["path"])
         self.observer.daemon = True
         self.observer.start()
 
@@ -62,5 +65,5 @@ class Watcher:
             self.observer.join(timeout=5)
             self.observer = None
 
-    def restart(self, folders=None):
-        self.start(folders)
+    def restart(self, entries=None):
+        self.start(entries)

@@ -54,3 +54,20 @@ main.settings { max-width: 760px; margin: 24px auto; padding: 0 24px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
 .err { color: #c24b2a; font-size: 12px; margin-top: 8px; min-height: 1em; }
+
+/* setup page */
+.setup-title { font-size: 22px; margin: 8px 0 4px; }
+.choice { display: flex; gap: 14px; align-items: flex-start; cursor: pointer; }
+.choice:has(input[name="mode"]:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.choice > input { margin-top: 4px; }
+.choice .body { flex: 1; min-width: 0; }
+.choice .title { font-weight: 600; font-size: 15px; margin-bottom: 4px; }
+.choice .desc { color: var(--muted); font-size: 13px; line-height: 1.45; }
+.choice .count { margin-top: 8px; font-size: 13px; font-weight: 550; }
+code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chip { border-radius: 999px; }
+.toggle { font-size: 12px; color: var(--muted); white-space: nowrap; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.folder .sub { font-family: -apple-system, sans-serif; color: var(--muted); font-size: 11px; margin-top: 2px; }
+button.big { font-size: 14px; padding: 9px 18px; }
+#chosen { margin-top: 10px; }

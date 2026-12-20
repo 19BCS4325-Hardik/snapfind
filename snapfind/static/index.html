@@ -70,6 +70,7 @@ async function doSearch() {
 async function refreshStatus() {
   try {
     const s = await (await fetch("/api/status")).json();
+    if (!s.setup_done) { location.href = "/setup"; return; }
     const parts = [`${s.indexed} images indexed`];
     if (s.scanning) parts.push("scanning folders…");
     if (s.queue) parts.push(`${s.queue} waiting to index`);

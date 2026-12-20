@@ -165,3 +165,83 @@ def test_watcher_picks_up_new_screenshot(env):
     finally:
         w.stop()
         ix.stop()
+
+
+def test_folder_rules():
+    from snapfind import config
+
+    home = config.HOME
+    whole = [{"path": home, "recursive": True}]
+    assert config.is_watched(f"{home}/Pictures/trip/a.jpg", whole)
+    assert not config.is_watched(f"{home}/Library/Caches/a.png", whole)       # system data skipped
+    assert not config.is_watched(f"{home}/code/node_modules/x/a.png", whole)  # junk dirs skipped
+    assert not config.is_watched(f"{home}/.cache/a.png", whole)               # hidden dirs skipped
+    assert not config.is_watched(f"{home}/Pictures/notes.txt", whole)         # not an image
+
+    top = [{"path": f"{home}/Downloads", "recursive": False}]
+    assert config.is_watched(f"{home}/Downloads/shot.png", top)
+    assert not config.is_watched(f"{home}/Downloads/dataset/img1.png", top)   # subfolder excluded
+    assert not config.is_watched(f"{home}/Desktop/shot.png", top)             # other folder excluded
+
+
+def test_top_level_only_and_queue_purge(env, tmp_path):
+    imgs, made = env
+    from PIL import Image
+
+    from snapfind import config, db
+    from snapfind.indexer import Indexer, count_images
+
+    root = tmp_path / "dl"
+    (root / "dataset").mkdir(parents=True)
+    for p in (root / "top.png", root / "dataset" / "a.png", root / "dataset" / "b.png"):
+        Image.new("RGB", (200, 200), "red").save(p)
+    root = config.normalize_folder(str(root))
+    assert count_images(root, recursive=True)["count"] == 3
+    assert count_images(root, recursive=False)["count"] == 1
+
+    saved = config.load()
+    try:
+        config.save({"folders": saved["folders"] + [{"path": root, "recursive": False}]})
+        ix = Indexer()
+        ix.scan()
+        assert ix.queue_size() == 1 and f"{root}/top.png" in ix.pending
+
+        # Queue something, then remove its folder: the queued work must be dropped, not indexed.
+        ix.enqueue(f"{root}/dataset/a.png")
+        config.save(saved)
+        assert ix.purge_unwatched() == 2 and ix.queue_size() == 0
+        assert ix._process([(f"{root}/top.png", False)]) == 0  # stale item is skipped by the worker too
+        assert db.get_state(f"{root}/top.png") is None
+    finally:
+        config.save(saved)
+
+
+def test_setup_api(env, tmp_path):
+    imgs, made = env
+    from fastapi.testclient import TestClient
+
+    from snapfind import config
+    from snapfind.server import app
+
+    saved = config.load()
+    try:
+        config.save({"folders": [], "setup_done": False})
+        with TestClient(app) as client:
+            assert client.get("/api/status").json()["setup_done"] is False
+            assert client.get("/setup").status_code == 200
+            sugg = client.get("/api/suggestions").json()
+            assert os.path.isdir(sugg["screenshots"]) and sugg["home"] == config.HOME
+
+            est = client.get("/api/estimate", params={"path": str(imgs), "recursive": False}).json()
+            assert est["count"] == len([f for f in os.listdir(imgs) if config.is_image(f)])
+            assert client.get("/api/estimate", params={"path": "/no/such/dir"}).status_code == 400
+            assert client.post("/api/setup", json={"folders": []}).status_code == 400
+
+            r = client.post("/api/setup", json={"folders": [{"path": str(imgs), "recursive": False}]}).json()
+            assert r["folders"][0]["recursive"] is False
+            assert client.get("/api/status").json()["setup_done"] is True
+
+            r = client.patch("/api/folders", json={"path": str(imgs), "recursive": True}).json()
+            assert r["folders"][0]["recursive"] is True
+    finally:
+        config.save(saved)
