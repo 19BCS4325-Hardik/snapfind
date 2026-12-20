@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SnapFind · Settings</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <a href="/" class="brand">← SnapFind</a>
+    <div class="spacer"></div>
+  </header>
+  <main class="settings">
+    <section class="panel">
+      <h2>Folders</h2>
+      <div id="folders"></div>
+      <form class="add" id="addForm">
+        <input id="newFolder" placeholder="/Users/you/Pictures/Something  or  ~/Documents/Scans" autocomplete="off">
+        <button class="primary" type="submit">Add folder</button>
+      </form>
+      <div class="err" id="err"></div>
+      <div class="hint">Folders are scanned recursively. Hidden folders, apps and Photos libraries are skipped.
+        New images are picked up automatically while SnapFind is running.</div>
+    </section>
+
+    <section class="panel">
+      <h2>Index</h2>
+      <div class="kv" id="stats"></div>
+      <div class="actions" style="margin-top:14px">
+        <button id="rescan">Scan for changes</button>
+        <button id="reindex">Re-index everything</button>
+      </div>
+      <div class="hint">“Scan for changes” only processes new or modified files. “Re-index everything” re-runs OCR and the visual model on every image.</div>
+    </section>
+  </main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}
+
+function renderFolders(list) {
+  $("#folders").innerHTML = list.length ? list.map((f) => `
+    <div class="folder">
+      <div class="p">${esc(f.path)} ${f.exists ? "" : '<span class="warn">(not found)</span>'}</div>
+      <button data-path="${esc(f.path)}">Remove</button>
+    </div>`).join("") : '<div class="hint">No folders yet.</div>';
+}
+async function loadFolders() { renderFolders((await api("GET", "/api/folders")).folders); }
+
+async function loadStats() {
+  const s = await api("GET", "/api/status");
+  const clip = s.clip.loaded ? `ready (${s.clip.device})` : (s.clip.error ? "unavailable: " + s.clip.error : "loading…");
+  $("#stats").innerHTML = `
+    <div>Images indexed</div><div>${s.indexed}</div>
+    <div>Waiting</div><div>${s.queue}${s.scanning ? " (scanning…)" : ""}</div>
+    <div>Now indexing</div><div>${s.current ? esc(s.current) : "—"}</div>
+    <div>Errors</div><div>${s.errors}</div>
+    <div>OCR engine</div><div>${s.ocr === "vision" ? "Apple Vision" : s.ocr}</div>
+    <div>Visual model</div><div>${esc(clip)}</div>`;
+}
+
+$("#folders").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-path]");
+  if (!b || !confirm(`Stop indexing ${b.dataset.path}?\nIts images will be removed from the index (files are not touched).`)) return;
+  try { renderFolders((await api("DELETE", "/api/folders", { path: b.dataset.path })).folders); $("#err").textContent = ""; }
+  catch (err) { $("#err").textContent = err.message; }
+});
+$("#addForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const path = $("#newFolder").value.trim();
+  if (!path) return;
+  try { renderFolders((await api("POST", "/api/folders", { path })).folders); $("#newFolder").value = ""; $("#err").textContent = ""; }
+  catch (err) { $("#err").textContent = err.message; }
+});
+$("#rescan").onclick = () => api("POST", "/api/reindex").then(loadStats);
+$("#reindex").onclick = () => confirm("Re-run OCR and the visual model on every image? This can take a while.") &&
+  api("POST", "/api/reindex?force=true").then(loadStats);
+
+loadFolders(); loadStats(); setInterval(loadStats, 2000);
+</script>
+</body>
+</html>

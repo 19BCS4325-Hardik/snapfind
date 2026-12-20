@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn>=0.29
+watchdog>=4.0
+numpy>=1.26
+pillow>=10.0
+pillow-heif>=0.16
+torch>=2.2
+open_clip_torch>=2.24
+ocrmac>=1.0 ; sys_platform == "darwin"
+pytesseract>=0.3.10
