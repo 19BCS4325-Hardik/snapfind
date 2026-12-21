@@ -1,7 +1,7 @@
 """End-to-end check on sample images: index, skip unchanged, text search, visual search, API, watcher.
 
 Run: .venv/bin/python -m pytest -s tests
-(First run downloads the CLIP weights, ~600 MB.)
+(First run downloads the SigLIP 2 weights, ~1.5 GB, unless ./run.sh already did.)
 """
 import os
 import sys
@@ -295,3 +295,59 @@ def test_bad_files_big_photos_and_model_switch(env, tmp_path):
     finally:
         config.save(saved)
         Indexer().purge_unwatched()
+
+
+def test_search_survives_ocr_lookalikes(env, tmp_path):
+    """OCR often reads the digit 1 as the letter l: "micro1.ai" -> "microl.ai". Searching micro1 must still find it."""
+    imgs, made = env
+    import shutil
+    import time as _t
+
+    from snapfind import config, db
+    from snapfind.search import ocr_variants, search
+
+    assert ocr_variants("micro1") == ["micro1", "microl", "microi"]
+    assert ocr_variants("M1") == ["M1"] and ocr_variants("hello") == ["hello"] and ocr_variants("2026") == ["2026"]
+
+    folder = tmp_path / "certs"
+    folder.mkdir()
+    cert = folder / "certificate.jpg"
+    shutil.copy(imgs / "Screenshot invoice.png", cert)
+    saved = config.load()
+    try:
+        config.save({"folders": saved["folders"] + [{"path": str(folder), "recursive": False}]})
+        st = cert.stat()
+        db.register([(str(cert), st.st_mtime, st.st_size, st.st_mtime)], _t.time())
+        with db.session() as c:
+            img_id = c.execute("SELECT id FROM images WHERE path=?", (str(cert),)).fetchone()["id"]
+        # The kind of text Vision produces for a certificate body (1 misread as l):
+        db.save_text([(img_id, st.st_mtime, "This is to certify that\nAlex Doe\nduring microl's Al interview\n"
+                       "Became certified at microl.ai/apply-as-talent", cert.name)])
+        for q in ("micro1", "Micro1", "micro1 certified", "micro1.ai"):
+            res = search(q)
+            assert res and res[0]["name"] == "certificate.jpg", (q, [r["name"] for r in res[:3]])
+            assert "<mark>microl" in res[0]["snippet"]
+    finally:
+        config.save(saved)
+        db.delete_paths([str(cert)])
+
+
+def test_stuck_or_crashing_worker_is_skipped(monkeypatch):
+    """A file that hangs or kills its worker must be skipped, not freeze indexing."""
+    import hang_worker
+    from snapfind import indexer as ix_mod
+
+    monkeypatch.setattr(ix_mod, "BATCH_TIMEOUT", 3)
+    monkeypatch.setattr(ix_mod, "PER_FILE_TIMEOUT", 0)
+    monkeypatch.setattr(ix_mod, "FILE_TIMEOUT", 3)
+    ix = ix_mod.Indexer(num_workers=2)
+    try:
+        t = time.time()
+        out = ix._map(hang_worker.process, ["a.png", "hang.png", "b.png", "crash.png", "c.png"])
+        print(f"\nrecovered in {time.time() - t:.1f}s: {out}")
+        assert [o.get("text") for o in out] == ["a.png", None, "b.png", None, "c.png"]
+        assert out[1]["error"] == "timed out" and out[3]["error"] == "crashed the decoder"
+        assert time.time() - t < 30
+        assert ix._map(hang_worker.process, ["d.png"]) == [{"text": "d.png"}]  # workers usable again
+    finally:
+        ix.stop()

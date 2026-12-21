@@ -35,7 +35,19 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--download-model", action="store_true",
+                    help="download the visual model (one time, ~1.5 GB) and exit")
     args = ap.parse_args()
+
+    if args.download_model:
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        from snapfind import clip_model
+
+        print(f"Making sure the visual model ({clip_model.model_id()}) is downloaded "
+              "(one time, about 1.5 GB; later starts work offline)...")
+        clip_model.download()
+        print("Visual model ready.")
+        return
 
     if not _port_free(args.host, args.port):
         sys.exit(f"Port {args.port} is already in use (is SnapFind already running in another window?).\n"

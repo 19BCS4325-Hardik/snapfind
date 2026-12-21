@@ -6,6 +6,9 @@ numpy>=1.26,<2 ; sys_platform == "darwin" and platform_machine == "x86_64"  # Py
 pillow>=10.0
 pillow-heif>=0.16
 torch>=2.2
-open_clip_torch>=2.24
+open_clip_torch>=2.32          # 2.32+ includes Google SigLIP 2
+transformers>=4.45             # SigLIP 2 text tokenizer
+sentencepiece>=0.2
+protobuf>=4.25
 ocrmac>=1.0 ; sys_platform == "darwin"
 pytesseract>=0.3.10

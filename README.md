@@ -4,7 +4,7 @@ Search your Mac's screenshots and photos by the **text in them** or by **what th
 Everything runs locally and for free: there are no API keys or cloud services, and nothing leaves your machine.
 
 - **Text search** uses Apple Vision OCR (through `ocrmac`), with Tesseract as a fallback. The text is stored in SQLite FTS5.
-- **Visual search** uses the open CLIP model (ViT-B-32, `laion2b_s34b_b79k`) on Apple Silicon's GPU (MPS) or the CPU. You can search with descriptions like "a dog on a beach" or "bar chart".
+- **Visual search** uses Google's open **SigLIP 2** model (ViT-B/16, 256 px, Apache 2.0) on Apple Silicon's GPU (MPS) or the CPU. You can search with descriptions like "sunset", "superman" or "a dog on a beach". It downloads once from Hugging Face; after that it runs offline.
 - **Hybrid ranking:** both scores are combined into one list. Images that match on both text and visuals rank highest.
 - **Auto-indexing:** new screenshots are picked up within a few seconds while SnapFind is running.
 - **You choose the scope:** screenshots only, specific folders (with or without their subfolders), or your whole Mac.
@@ -13,7 +13,7 @@ Everything runs locally and for free: there are no API keys or cloud services, a
 
 - macOS on Apple Silicon or Intel.
 - **Python 3.11 or newer.** The `python3` that comes with macOS is 3.9, which is too old. Check with `python3 --version`. If you get 3.9, install Python 3.12 from https://www.python.org/downloads/macos/ or run `brew install python@3.12`.
-- About 1.5 GB of disk space for PyTorch and the CLIP model. The model (about 600 MB) downloads once, the first time you run SnapFind. After that it works offline.
+- About 3 GB of disk space for PyTorch and the visual model. The model (about 1.5 GB) downloads once from Hugging Face, the first time you run `./run.sh`. After that SnapFind works fully offline.
 - Optional: Tesseract (`brew install tesseract`). It is only used if Apple Vision isn't available.
 
 ## Setup
@@ -26,7 +26,7 @@ cd snapfind
 ./run.sh
 ```
 
-On the first run it finds a suitable Python (3.11+), creates `.venv`, installs the requirements (a few minutes), and then starts SnapFind. If it can't find a suitable Python, it tells you what to install.
+On the first run it finds a suitable Python (3.11+), creates `.venv`, installs the requirements, downloads the visual model (about 1.5 GB, one time), and then starts SnapFind. If it can't find a suitable Python, it tells you what to install.
 
 To set it up by hand instead:
 
@@ -34,6 +34,7 @@ To set it up by hand instead:
 python3.12 -m venv .venv          # use 3.11+, not the built-in python3
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m snapfind --download-model   # one-time model download (~1.5 GB), so the first start isn't slow
 ```
 
 ## Run
@@ -59,10 +60,10 @@ The first time you open SnapFind, it asks what to index and shows how many image
 
 Nothing is indexed until you click **Start indexing**. Indexing then runs in the background in two passes, and the status line at the top shows how far each one has got:
 
-1. **Visual pass** (about 35 images/s on Apple Silicon). Every image becomes searchable by what it shows.
+1. **Visual pass** (about 18 images/s on Apple Silicon). Every image becomes searchable by what it shows.
 2. **Text pass** (about 9 images/s). OCR reads the text in each image, newest images first.
 
-For example, 10,000 images are searchable by content after about 5 minutes, and fully searchable by text after about 20.
+For example, 10,000 images are searchable by content after about 10 minutes, and fully searchable by text after about 20.
 If you quit SnapFind partway through, indexing continues where it stopped the next time you start it.
 
 To change your choice later, click **Change folders** at the top right of the search page.
@@ -87,7 +88,7 @@ Everything lives in `~/.snapfind/`:
 
 | File | What it holds |
 |---|---|
-| `snapfind.db` | SQLite database: paths, dates, OCR text (FTS5) and CLIP vectors (float32 BLOBs) |
+| `snapfind.db` | SQLite database: paths, dates, OCR text (FTS5) and visual-model vectors (float32 BLOBs) |
 | `thumbs/` | Cached thumbnails |
 | `config.json` | Your folders and whether each one includes subfolders |
 
@@ -131,24 +132,35 @@ tests/
   make_samples.py, test_smoke.py
 ```
 
-## Changing the visual model
+## The visual model
 
-SnapFind uses CLIP ViT-B-32 (`laion2b_s34b_b79k`) by default. To try another [open_clip](https://github.com/mlfoundations/open_clip) model, set `SNAPFIND_MODEL` to `<architecture>:<pretrained tag>`:
+SnapFind uses **SigLIP 2** (`ViT-B-16-SigLIP2-256`, from Google, via [open_clip](https://github.com/mlfoundations/open_clip)).
+In our tests it put the right image first for 43 of 43 descriptive searches, against 40 of 43 for the older CLIP ViT-B-32,
+and it also understands screenshots ("python error traceback", "wifi password"). It's about twice as slow to index as CLIP.
+
+The model weights are never stored in this repository. They download from Hugging Face into `~/.cache/huggingface`
+the first time you run `./run.sh` (or `python -m snapfind --download-model`), and later starts load them without going online.
+
+To use a different [open_clip](https://github.com/mlfoundations/open_clip) model, set `SNAPFIND_MODEL` to `<architecture>:<pretrained tag>`.
+For example, the older CLIP is about 2× faster to index but less accurate:
 
 ```bash
-SNAPFIND_MODEL="ViT-B-16:dfn2b" ./run.sh
+SNAPFIND_MODEL="ViT-B-32:laion2b_s34b_b79k" ./run.sh
 ```
 
-The weights download once from Hugging Face and are cached in `~/.cache/huggingface`. After that, SnapFind loads them without going online.
 When the model changes, every image's visual data is recomputed automatically.
-Other models score similarity on different scales, so you may need to adjust the thresholds in `snapfind/search.py` (see below).
 
-## Tuning the ranking
+## How results are ranked
 
-The ranking constants are at the top of `snapfind/search.py`:
-- `TEXT_WEIGHT` and `CLIP_WEIGHT` set how much each kind of match counts.
-- `CLIP_FLOOR` is the minimum similarity for a visual match. Raise it if you see too many loose matches.
-- `CLIP_MARGIN` controls how far below the best visual match other results can be and still appear.
+Every image gets two scores from 0 to 1:
+- a **text score**: 0.6–0.9 if all the words you typed appear in its OCR text, lower if only some do;
+- a **visual score**: from SigLIP 2's probability that the image shows what you typed.
+
+Results are sorted by the higher of the two, with a small bonus when both match. So an image with your exact words
+in it (like "micro1" on a certificate) or one that clearly shows what you typed (like a sunset) comes first.
+OCR's common look-alike mistakes are handled too: searching `micro1` also finds text read as `microl`.
+
+The constants are at the top of `snapfind/search.py` if you want to tune them.
 
 ## Troubleshooting
 

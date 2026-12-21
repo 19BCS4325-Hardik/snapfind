@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
@@ -25,6 +26,10 @@ log = logging.getLogger("snapfind.indexer")
 VISUAL_BATCH = 64
 TEXT_BATCH = 32
 EMBED_BATCH = 32
+# If a batch takes longer than this, assume a worker is stuck: restart workers, retry file by file.
+BATCH_TIMEOUT = 60       # seconds, plus PER_FILE_TIMEOUT per file per worker
+PER_FILE_TIMEOUT = 5
+FILE_TIMEOUT = 60        # a single file that takes longer than this is skipped
 DEFAULT_WORKERS = max(2, min(8, os.cpu_count() or 2))  # decoding scales with cores; OCR levels off at ~4
 
 
@@ -95,9 +100,7 @@ class Indexer:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=10)
-        if self._pool:
-            self._pool.shutdown(wait=False, cancel_futures=True)
-            self._pool = None
+        self._kill_pool()
 
     # ---- registering files ------------------------------------------------------------
     def enqueue(self, path: str, force: bool = False):
@@ -278,34 +281,51 @@ class Indexer:
                                              initializer=workers.init_worker)
         return self._pool
 
+    def _kill_pool(self):
+        """Stop the worker processes outright (used when one is stuck or crashed)."""
+        pool, self._pool = self._pool, None
+        if pool is None:
+            return
+        for proc in list(getattr(pool, "_processes", {}).values()):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
+
     def _map(self, fn, paths, *args):
-        """Run fn(path, *args) for each path in the worker processes; one bad file can't stop the batch."""
+        """Run fn(path, *args) for each path in the worker processes.
+
+        One bad file can't stop indexing: if a worker crashes or the batch stalls (a decoder stuck
+        on a strange file), the workers are restarted and the files retried one at a time; a file
+        that crashes or stalls again comes back as an error and is skipped.
+        """
         if self.num_workers <= 0:
             return [fn(p, *args) for p in paths]
+        deadline = time.time() + BATCH_TIMEOUT + PER_FILE_TIMEOUT * len(paths) / max(1, self.num_workers)
+        futures = [self._get_pool().submit(fn, p, *args) for p in paths]
+        out = []
         try:
-            futures = [self._get_pool().submit(fn, p, *args) for p in paths]
-            return [self._result(f) for f in futures]
-        except BrokenProcessPool:
-            # A worker crashed (e.g. a corrupt file took down the decoder). Retry one at a time
-            # so only the file that crashes again is marked as failed.
-            log.warning("A worker process crashed; retrying this batch one file at a time")
-            self._pool = None
-            out = []
-            for p in paths:
-                try:
-                    out.append(self._get_pool().submit(fn, p, *args).result())
-                except BrokenProcessPool:
-                    self._pool = None
-                    out.append({"error": "crashed the decoder"})
-                except Exception as e:
-                    out.append({"error": f"{type(e).__name__}: {e}"})
+            for f in futures:
+                out.append(self._result(f, max(0.1, deadline - time.time())))
             return out
+        except (BrokenProcessPool, FuturesTimeout) as e:
+            reason = "crashed" if isinstance(e, BrokenProcessPool) else "stalled"
+            log.warning("A worker process %s; retrying %d files one at a time", reason, len(paths) - len(out))
+            self._kill_pool()
+        for p in paths[len(out):]:
+            try:
+                out.append(self._result(self._get_pool().submit(fn, p, *args), FILE_TIMEOUT))
+            except (BrokenProcessPool, FuturesTimeout) as e:
+                self._kill_pool()
+                out.append({"error": "crashed the decoder" if isinstance(e, BrokenProcessPool) else "timed out"})
+        return out
 
     @staticmethod
-    def _result(future):
+    def _result(future, timeout):
         try:
-            return future.result()
-        except BrokenProcessPool:
+            return future.result(timeout=timeout)
+        except (BrokenProcessPool, FuturesTimeout):
             raise
         except Exception as e:  # e.g. a result that couldn't be sent back: skip that file only
             return {"error": f"{type(e).__name__}: {e}"}

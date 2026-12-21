@@ -14,7 +14,7 @@
   <main class="settings">
     <h1 class="setup-title">What should SnapFind search?</h1>
     <p class="hint">Pick where your images are. You can change this later in Settings.
-      Images become searchable by what they show first (about 35 per second); their text is read afterwards in the background (about 9 per second).</p>
+      Images become searchable by what they show first (about 18 per second); their text is read afterwards in the background (about 9 per second).</p>
 
     <div class="choice panel">
       <input type="radio" name="mode" value="screenshots" checked>
@@ -60,7 +60,7 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-const VISUAL_RATE = 35, TEXT_RATE = 9; // images per second, measured on an M-series Mac
+const VISUAL_RATE = 18, TEXT_RATE = 9; // images per second, measured on an M-series Mac
 let sugg = null, chosen = []; // chosen: [{path, recursive, count, capped}]
 const counts = {}; // cache "path|recursive" -> {count, capped}
 

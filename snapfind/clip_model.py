@@ -1,7 +1,9 @@
 """Image/text embedding model (open_clip), on Apple MPS when available, else CPU.
 
-Choose the model with SNAPFIND_MODEL="<architecture>:<pretrained tag>", e.g. "ViT-B-32:laion2b_s34b_b79k".
-Weights download once from Hugging Face and are cached in ~/.cache/huggingface.
+Default: Google's SigLIP 2 (ViT-B/16, 256 px), which also reads text in screenshots well and gives a
+calibrated match probability. Choose another with SNAPFIND_MODEL="<architecture>:<pretrained tag>",
+e.g. "ViT-B-32:laion2b_s34b_b79k" (older, ~3x faster, less accurate).
+Weights download once from Hugging Face (~1.5 GB) and are cached in ~/.cache/huggingface.
 """
 import logging
 import os
@@ -12,11 +14,12 @@ import numpy as np
 
 log = logging.getLogger("snapfind.clip")
 
-DEFAULT_MODEL = "ViT-B-32:laion2b_s34b_b79k"
+DEFAULT_MODEL = "ViT-B-16-SigLIP2-256:webli"
 MODEL_NAME, PRETRAINED = os.environ.get("SNAPFIND_MODEL", DEFAULT_MODEL).split(":", 1)
 
 _lock = threading.Lock()
-_state = {"model": None, "preprocess": None, "tokenizer": None, "device": None, "error": None, "side": 224}
+_state = {"model": None, "preprocess": None, "tokenizer": None, "device": None, "error": None, "side": 224,
+          "calibration": None, "dtype": None}
 
 
 def model_id() -> str:
@@ -34,17 +37,23 @@ def _load():
             import torch
 
             device = "mps" if torch.backends.mps.is_available() else "cpu"
-            log.info("Loading CLIP %s (%s) on %s ...", MODEL_NAME, PRETRAINED, device)
+            log.info("Loading visual model %s (%s) on %s ...", MODEL_NAME, PRETRAINED, device)
             model, preprocess = _create(open_clip)
-            model.eval().to(device)
+            # Half precision on the Mac GPU: ~1.4x faster, same results in our tests.
+            dtype = torch.float16 if device == "mps" else torch.float32
+            model.eval().to(device, dtype=dtype)
+            _state["dtype"] = dtype
             size = getattr(model.visual, "image_size", 224)
             _state["side"] = int(size[0] if isinstance(size, (tuple, list)) else size)
+            bias = getattr(model, "logit_bias", None)
+            if bias is not None:  # SigLIP models: similarities map to a calibrated match probability
+                _state["calibration"] = (float(model.logit_scale.detach().float().exp()), float(bias.detach().float()))
             _state.update(
                 model=model,
                 preprocess=preprocess,
                 device=device,
             )
-            log.info("CLIP ready on %s", device)
+            log.info("Visual model ready on %s", device)
         except Exception as e:
             log.exception("Could not load CLIP; visual search disabled")
             _state["error"] = str(e)
@@ -70,6 +79,13 @@ def _create(open_clip):
     return model, preprocess
 
 
+def download() -> None:
+    """Fetch the model once (used by run.sh before the first start), then exit."""
+    import open_clip
+
+    _create(open_clip)
+
+
 def available() -> bool:
     _load()
     return _state["model"] is not None
@@ -78,6 +94,16 @@ def available() -> bool:
 def status() -> dict:
     return {"loaded": _state["model"] is not None, "device": _state["device"], "error": _state["error"],
             "model": model_id()}
+
+
+def match_probability(sims):
+    """For SigLIP models, turn cosine similarities into the probability (0..1) that the image
+    matches the text. Returns None for CLIP models, which have no calibrated scale."""
+    cal = _state["calibration"]
+    if cal is None:
+        return None
+    scale, bias = cal
+    return 1.0 / (1.0 + np.exp(-(scale * np.asarray(sims) + bias)))
 
 
 def image_side() -> int:
@@ -92,7 +118,7 @@ def embed_images(images) -> np.ndarray | None:
     import torch
 
     with _lock, torch.no_grad():
-        batch = torch.stack([_state["preprocess"](im) for im in images]).to(_state["device"])
+        batch = torch.stack([_state["preprocess"](im) for im in images]).to(_state["device"], _state["dtype"])
         feats = _state["model"].encode_image(batch).float()
         feats = feats / feats.norm(dim=-1, keepdim=True)
         return feats.cpu().numpy().astype(np.float32)

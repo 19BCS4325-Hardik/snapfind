@@ -53,4 +53,14 @@ if [ ! -f "$STAMP" ] || ! cmp -s requirements.txt "$STAMP"; then
   cp requirements.txt "$STAMP"
 fi
 
+# 4. Download the visual model before the first start, so the app doesn't look frozen.
+MODEL_STAMP=.venv/.model-downloaded
+if [ ! -f "$MODEL_STAMP" ] || ! grep -qx "${SNAPFIND_MODEL:-default}" "$MODEL_STAMP"; then
+  if .venv/bin/python -m snapfind --download-model; then
+    echo "${SNAPFIND_MODEL:-default}" > "$MODEL_STAMP"
+  else
+    echo "Could not download the visual model yet (no internet?). SnapFind will retry when it starts."
+  fi
+fi
+
 exec .venv/bin/python -m snapfind "$@"

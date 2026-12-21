@@ -89,7 +89,7 @@ async function addFolder(path) {
   try {
     const est = await api("GET", `/api/estimate?path=${encodeURIComponent(path)}&recursive=${$("#newRecursive").checked}`);
     const n = est.count.toLocaleString() + (est.capped ? "+" : "");
-    if (est.count > 2000 && !confirm(`${est.path} has ${n} images. They become searchable by content in about ${Math.ceil(est.count / 35 / 60)} min, with text search complete in about ${Math.ceil(est.count / 9 / 60)} min. Add it?`)) return;
+    if (est.count > 2000 && !confirm(`${est.path} has ${n} images. They become searchable by content in about ${Math.ceil(est.count / 18 / 60)} min, with text search complete in about ${Math.ceil(est.count / 9 / 60)} min. Add it?`)) return;
     renderFolders((await api("POST", "/api/folders", { path, recursive: $("#newRecursive").checked })).folders);
     $("#newFolder").value = ""; $("#err").textContent = "";
   } catch (err) { $("#err").textContent = err.message; }
