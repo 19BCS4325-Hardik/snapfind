@@ -2,10 +2,15 @@ name: Daily log
 
 on:
   schedule:
-    # GitHub cron is UTC. 08:00 UTC = 10:00 Berlin in summer, 09:00 UTC = 10:00 in winter;
-    # scripts/daily_check.py only commits once per day, at or after 10:00 Berlin time.
-    - cron: "0 8 * * *"
-    - cron: "0 9 * * *"
+    # GitHub cron is UTC and busy at the top of the hour (runs there get delayed or dropped),
+    # so try at :17 past several hours. 08:17 UTC = 10:17 Berlin in summer, 09:17 UTC in winter;
+    # the later slots are backups. scripts/daily_check.py commits at most once per day, and
+    # only at or after 10:00 Berlin time, so extra runs just do nothing.
+    - cron: "17 8 * * *"
+    - cron: "17 9 * * *"
+    - cron: "47 10 * * *"
+    - cron: "17 12 * * *"
+    - cron: "17 14 * * *"
   workflow_dispatch: # "Run workflow" button in the Actions tab
 
 permissions:
