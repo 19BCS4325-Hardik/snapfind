@@ -31,7 +31,7 @@ header .spacer { flex: 1; }
 .card .row { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
 .card .snippet { font-size: 12px; color: var(--muted); line-height: 1.4; max-height: 4.2em; overflow: hidden; word-break: break-word; }
 mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1px; }
-.badge { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--line); }
+.badge { white-space: nowrap; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--line); }
 .badge.text { color: #1f7a3a; } .badge.visual { color: #8a4bd6; } .badge.both { color: var(--accent); }
 .actions { display: flex; gap: 8px; }
 button, .btn { font: inherit; font-size: 12px; padding: 5px 10px; border-radius: 7px; border: 1px solid var(--line);

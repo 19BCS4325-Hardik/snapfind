@@ -1,5 +1,21 @@
 # SnapFind
 
+**Find any screenshot or photo on your Mac by typing a word that's in it, or what it shows. Free, private, fully offline.**
+
+![SnapFind searching for "certificate"](docs/screenshot.png)
+
+## Quick start
+
+```bash
+git clone https://github.com/19BCS4325-Hardik/snapfind.git
+cd snapfind
+./run.sh
+```
+
+Your browser opens at http://localhost:8000. Pick which folders to index, then search. You need Python 3.11 or newer (see [Requirements](#requirements)).
+
+## What it does
+
 Search your Mac's screenshots and photos by the **text in them** or by **what they show**.
 Everything runs locally and for free: there are no API keys or cloud services, and nothing leaves your machine.
 
@@ -176,3 +192,7 @@ The constants are at the top of `snapfind/search.py` if you want to tune them.
 ## Notes
 
 - The server listens only on `127.0.0.1`. Requests from other websites, and requests with a non-localhost `Host` header, are refused.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The SigLIP 2 model weights are released by Google under Apache 2.0.
