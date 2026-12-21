@@ -14,7 +14,7 @@
   <main class="settings">
     <h1 class="setup-title">What should SnapFind search?</h1>
     <p class="hint">Pick where your images are. You can change this later in Settings.
-      Indexing runs at about 5 images per second, so smaller choices are ready sooner.</p>
+      Images become searchable by what they show first (about 35 per second); their text is read afterwards in the background (about 9 per second).</p>
 
     <div class="choice panel">
       <input type="radio" name="mode" value="screenshots" checked>
@@ -60,7 +60,7 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-const RATE = 5; // images per second, rough
+const VISUAL_RATE = 35, TEXT_RATE = 9; // images per second, measured on an M-series Mac
 let sugg = null, chosen = []; // chosen: [{path, recursive, count, capped}]
 const counts = {}; // cache "path|recursive" -> {count, capped}
 
@@ -74,8 +74,8 @@ async function api(method, url, body) {
   return data;
 }
 function short(p) { return sugg && p.startsWith(sugg.home) ? "~" + p.slice(sugg.home.length) : p; }
-function duration(n) {
-  const s = n / RATE;
+function duration(n, rate) {
+  const s = n / rate;
   if (s < 90) return "under 2 minutes";
   if (s < 3600) return `about ${Math.round(s / 60)} minutes`;
   return `about ${(s / 3600).toFixed(1)} hours`;
@@ -83,7 +83,8 @@ function duration(n) {
 function describe(c) {
   if (!c) return "counting…";
   const n = c.count.toLocaleString() + (c.capped ? "+" : "");
-  return `${n} images · ${c.count ? duration(c.count) : "nothing to index"}`;
+  if (!c.count) return `${n} images · nothing to index`;
+  return `${n} images · searchable by content in ${duration(c.count, VISUAL_RATE)}, text search complete in ${duration(c.count, TEXT_RATE)}`;
 }
 async function estimate(path, recursive) {
   const key = path + "|" + recursive;

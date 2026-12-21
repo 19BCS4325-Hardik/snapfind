@@ -94,7 +94,7 @@ def api_thumb(img_id: int):
         raise HTTPException(404, "file is gone")
     thumb = config.THUMB_DIR / f"{img_id}.jpg"
     if not thumb.exists() or thumb.stat().st_mtime < os.stat(src).st_mtime:
-        img = load_image(src)
+        img = load_image(src, max_side=THUMB_SIZE * 2)
         img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
         img.save(thumb, "JPEG", quality=82)
     return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "max-age=300"})
@@ -124,13 +124,17 @@ def api_open(img_id: int, body: OpenRequest):
 @app.get("/api/status")
 def api_status():
     cfg = config.load()
+    p = db.progress()
     return {
         "setup_done": cfg["setup_done"],
-        "indexed": db.count(),
-        "queue": indexer.queue_size(),
+        "indexed": p["total"],              # images known (searchable once the visual pass reaches them)
+        "visual_todo": p["visual_todo"],    # still waiting for the visual pass
+        "text_todo": p["text_todo"],        # still waiting for OCR
+        "queue": max(p["visual_todo"], p["text_todo"]),
         "scanning": indexer.stats["scanning"],
-        "current": indexer.stats["current"],
-        "errors": indexer.stats["errors"],
+        "phase": indexer.stats["phase"],
+        "rate": indexer.stats["rate"],      # images per second in the last batch
+        "errors": p["failed"],
         "ocr": ocr.backend(),
         "clip": clip_model.status(),
         "folders": cfg["folders"],

@@ -11,15 +11,27 @@ Everything runs locally and for free: there are no API keys or cloud services, a
 
 ## Requirements
 
-- macOS (Apple Silicon or Intel) and Python 3.11 or newer
+- macOS on Apple Silicon or Intel.
+- **Python 3.11 or newer.** The `python3` that comes with macOS is 3.9, which is too old. Check with `python3 --version`. If you get 3.9, install Python 3.12 from https://www.python.org/downloads/macos/ or run `brew install python@3.12`.
 - About 1.5 GB of disk space for PyTorch and the CLIP model. The model (about 600 MB) downloads once, the first time you run SnapFind. After that it works offline.
 - Optional: Tesseract (`brew install tesseract`). It is only used if Apple Vision isn't available.
 
 ## Setup
 
+The easiest way is to let `run.sh` do everything:
+
 ```bash
-cd screenshot-search
-python3 -m venv .venv
+git clone https://github.com/19BCS4325-Hardik/snapfind.git
+cd snapfind
+./run.sh
+```
+
+On the first run it finds a suitable Python (3.11+), creates `.venv`, installs the requirements (a few minutes), and then starts SnapFind. If it can't find a suitable Python, it tells you what to install.
+
+To set it up by hand instead:
+
+```bash
+python3.12 -m venv .venv          # use 3.11+, not the built-in python3
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -45,8 +57,15 @@ The first time you open SnapFind, it asks what to index and shows how many image
 | **Choose folders** | Only the folders you pick. Use **Choose folder…** for the Finder picker, or type a path. Each folder has an **include subfolders** switch. |
 | **Whole Mac** | Every image in your home folder, skipping `~/Library`, hidden folders, apps and the Photos library |
 
-Nothing is indexed until you click **Start indexing**. Indexing then runs in the background, and the status line at the top shows how far it has got.
-Roughly, it handles 2–10 images per second on Apple Silicon, so 1,000 images takes a few minutes.
+Nothing is indexed until you click **Start indexing**. Indexing then runs in the background in two passes, and the status line at the top shows how far each one has got:
+
+1. **Visual pass** (about 35 images/s on Apple Silicon). Every image becomes searchable by what it shows.
+2. **Text pass** (about 9 images/s). OCR reads the text in each image, newest images first.
+
+For example, 10,000 images are searchable by content after about 5 minutes, and fully searchable by text after about 20.
+If you quit SnapFind partway through, indexing continues where it stopped the next time you start it.
+
+To change your choice later, click **Change folders** at the top right of the search page.
 
 Tip: Downloads often holds code projects and datasets with thousands of images. Add it with **include subfolders** turned off to index only the files saved directly in it.
 
@@ -59,7 +78,7 @@ Tip: Downloads often holds code projects and datasets with thousands of images. 
 - Type in the search box. Results update as you type, and the last word matches as a prefix.
 - Each result has a badge showing why it matched: **text**, **visual** or **text + visual**. Matched words in the OCR text are highlighted.
 - Click a thumbnail or **Open** to open the file in Preview. **Show in Finder** reveals the file in Finder.
-- **Settings** (top right) lets you add or remove folders, and turn **include subfolders** on or off for each one. When you remove a folder or narrow its scope, its queued work is dropped right away and its images leave the index. Settings also has **Scan for changes**, which only processes new or changed files, **Re-index everything**, and **Run setup again**.
+- **Settings** (top right) lets you add or remove folders, and turn **include subfolders** on or off for each one. When you remove a folder or narrow its scope, its queued work is dropped right away and its images leave the index. Settings also has **Scan for changes**, which only processes new or changed files, and **Re-index everything**.
 - With an empty search box, SnapFind shows the most recent images.
 
 ## Where data is stored
@@ -101,8 +120,9 @@ snapfind/
   config.py       data dir, folder list, file filters
   db.py           SQLite schema, FTS5, vector storage and in-memory vector matrix
   ocr.py          Apple Vision OCR, Tesseract fallback
-  clip_model.py   open_clip image and text embeddings (MPS or CPU)
-  indexer.py      folder scan plus a background worker (OCR and CLIP in batches)
+  clip_model.py   open_clip image and text embeddings (MPS or CPU); model set by SNAPFIND_MODEL
+  indexer.py      folder scan, plus the two passes (visual, then text) driven from the database
+  workers.py      decoding, resizing and OCR, run in parallel worker processes
   watcher.py      watchdog: index new or renamed screenshots
   search.py       hybrid ranking (bm25 and cosine similarity) and highlighted snippets
   server.py       FastAPI routes
@@ -111,12 +131,35 @@ tests/
   make_samples.py, test_smoke.py
 ```
 
+## Changing the visual model
+
+SnapFind uses CLIP ViT-B-32 (`laion2b_s34b_b79k`) by default. To try another [open_clip](https://github.com/mlfoundations/open_clip) model, set `SNAPFIND_MODEL` to `<architecture>:<pretrained tag>`:
+
+```bash
+SNAPFIND_MODEL="ViT-B-16:dfn2b" ./run.sh
+```
+
+The weights download once from Hugging Face and are cached in `~/.cache/huggingface`. After that, SnapFind loads them without going online.
+When the model changes, every image's visual data is recomputed automatically.
+Other models score similarity on different scales, so you may need to adjust the thresholds in `snapfind/search.py` (see below).
+
 ## Tuning the ranking
 
 The ranking constants are at the top of `snapfind/search.py`:
 - `TEXT_WEIGHT` and `CLIP_WEIGHT` set how much each kind of match counts.
 - `CLIP_FLOOR` is the minimum similarity for a visual match. Raise it if you see too many loose matches.
 - `CLIP_MARGIN` controls how far below the best visual match other results can be and still appear.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Safari says it can't connect to the server | SnapFind isn't running. Look at the Terminal window for the error, and keep that window open while you use SnapFind. |
+| `SnapFind needs Python 3.11 or newer` | Install Python 3.12 (see Requirements), then run `./run.sh` again. It rebuilds `.venv` by itself. |
+| `TypeError: unsupported operand type(s) for \|` | `.venv` was made with Python 3.9. Run `rm -rf .venv` and then `./run.sh`. |
+| `Port 8000 is already in use` | SnapFind is already running in another window. Stop it, or run `./run.sh --port 8001` and open http://localhost:8001. |
+| `permission denied: ./run.sh` | Run `chmod +x run.sh` once, or start it with `sh run.sh`. |
+| 0 images indexed | Allow Terminal to access your folders: System Settings → Privacy & Security → Files and Folders. Then click **Scan for changes** in Settings. |
 
 ## Notes
 

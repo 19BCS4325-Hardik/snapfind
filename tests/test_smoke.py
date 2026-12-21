@@ -40,15 +40,18 @@ def test_index_and_skip(env):
     from snapfind.indexer import Indexer
 
     ix = Indexer()
-    paths = [str(imgs / n) for n in made]
     t = time.time()
-    n = ix._process([(p, False) for p in paths])
-    print(f"\nindexed {n} images in {time.time() - t:.1f}s")
-    assert n == len(made) == db.count()
+    assert ix.scan()["queued"] == len(made)
+    assert db.progress() == {"total": len(made), "visual_todo": len(made), "text_todo": len(made), "failed": 0}
+    n = ix.run_until_idle()
+    print(f"\nindexed {len(made)} images ({n} pass steps) in {time.time() - t:.1f}s")
+    assert db.count() == len(made)
+    assert db.progress()["visual_todo"] == 0 and db.progress()["text_todo"] == 0
 
-    # Unchanged files are skipped on a second pass.
-    assert ix._process([(p, False) for p in paths]) == 0
+    # Unchanged files are skipped on a second scan.
     assert ix.scan()["queued"] == 0
+    assert ix.run_once() == 0
+    ix.stop()
 
     row = [r for r in db.recent(50) if r["path"].endswith("Screenshot error.png")][0]
     print("OCR text:", repr(row["ocr_text"]))
@@ -128,7 +131,8 @@ def test_api_and_delete(env):
         assert db.count() == len(made) - 1
         assert db.get_state(str(victim)) is None
         victim.write_bytes(backup)
-        indexer.index_now(str(victim))
+        indexer.enqueue(str(victim))
+        indexer.run_until_idle()
         assert db.count() == len(made)
 
 
@@ -184,7 +188,7 @@ def test_folder_rules():
     assert not config.is_watched(f"{home}/Desktop/shot.png", top)             # other folder excluded
 
 
-def test_top_level_only_and_queue_purge(env, tmp_path):
+def test_top_level_only_and_purge(env, tmp_path):
     imgs, made = env
     from PIL import Image
 
@@ -203,15 +207,19 @@ def test_top_level_only_and_queue_purge(env, tmp_path):
     try:
         config.save({"folders": saved["folders"] + [{"path": root, "recursive": False}]})
         ix = Indexer()
+        before = db.progress()["visual_todo"]
         ix.scan()
-        assert ix.queue_size() == 1 and f"{root}/top.png" in ix.pending
+        assert db.progress()["visual_todo"] == before + 1           # only top.png, not the subfolder
+        assert db.get_state(f"{root}/top.png") and not db.get_state(f"{root}/dataset/a.png")
+        ix.enqueue(f"{root}/dataset/a.png")                          # watcher event for an excluded file
+        assert not db.get_state(f"{root}/dataset/a.png")
 
-        # Queue something, then remove its folder: the queued work must be dropped, not indexed.
-        ix.enqueue(f"{root}/dataset/a.png")
+        # Remove the folder before its images are processed: the pending work must be dropped.
         config.save(saved)
-        assert ix.purge_unwatched() == 2 and ix.queue_size() == 0
-        assert ix._process([(f"{root}/top.png", False)]) == 0  # stale item is skipped by the worker too
+        assert ix.purge_unwatched() == 1
         assert db.get_state(f"{root}/top.png") is None
+        assert db.progress()["visual_todo"] == before
+        ix.stop()
     finally:
         config.save(saved)
 
@@ -245,3 +253,45 @@ def test_setup_api(env, tmp_path):
             assert r["folders"][0]["recursive"] is True
     finally:
         config.save(saved)
+
+
+def test_bad_files_big_photos_and_model_switch(env, tmp_path):
+    imgs, made = env
+    from PIL import Image, ImageDraw
+
+    import make_samples
+    from snapfind import clip_model, config, db
+    from snapfind.indexer import Indexer
+    from snapfind.search import search
+
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "broken.png").write_bytes(b"this is not an image")   # corrupt file
+    Image.new("RGB", (20, 20), "blue").save(extra / "icon.png")     # too small to bother with
+    big = Image.new("RGB", (6000, 4000), "white")                    # big camera-sized JPEG with text
+    ImageDraw.Draw(big).text((400, 1800), "Parking level 3 spot 117", fill="black", font=make_samples._font(220))
+    big.save(extra / "IMG_9001.jpg", quality=90)
+
+    saved = config.load()
+    try:
+        config.save({"folders": saved["folders"] + [{"path": str(extra), "recursive": True}]})
+        ix = Indexer()
+        before = db.count()
+        ix.scan()
+        ix.run_until_idle()
+        p = db.progress()
+        assert p["failed"] == 2 and p["visual_todo"] == 0 and p["text_todo"] == 0
+        assert db.count() == before + 1                       # only the big photo was added
+        assert search("parking spot")[0]["name"] == "IMG_9001.jpg"
+        assert all(r["name"] not in ("broken.png", "icon.png") for r in search(""))
+
+        # Switching the model recomputes every vector automatically.
+        db.set_meta("model", "some-old-model:tag")
+        ix2 = Indexer()
+        assert ix2.run_once() > 0 and db.get_meta("model") == clip_model.model_id()
+        ix2.run_until_idle()
+        assert db.progress()["visual_todo"] == 0
+        ix.stop(); ix2.stop()
+    finally:
+        config.save(saved)
+        Indexer().purge_unwatched()

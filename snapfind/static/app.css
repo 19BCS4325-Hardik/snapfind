@@ -37,7 +37,8 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
 button, .btn { font: inherit; font-size: 12px; padding: 5px 10px; border-radius: 7px; border: 1px solid var(--line);
                background: var(--panel); color: var(--ink); cursor: pointer; }
 button:hover { border-color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary, .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+a.btn { display: inline-block; white-space: nowrap; }
 .empty { color: var(--muted); padding: 60px 24px; text-align: center; grid-column: 1 / -1; }
 
 main.settings { max-width: 760px; margin: 24px auto; padding: 0 24px; }

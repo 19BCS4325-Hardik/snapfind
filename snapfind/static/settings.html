@@ -24,8 +24,7 @@
       <div class="err" id="err"></div>
       <div class="hint">Turn off “include subfolders” to index only the images directly inside a folder
         (useful for Downloads, which often holds projects and datasets). Hidden folders, Library, apps and the
-        Photos library are always skipped. New images are picked up automatically while SnapFind is running.
-        <a href="/setup">Run setup again</a></div>
+        Photos library are always skipped. New images are picked up automatically while SnapFind is running.</div>
     </section>
 
     <section class="panel">
@@ -66,11 +65,12 @@ async function loadStats() {
   const clip = s.clip.loaded ? `ready (${s.clip.device})` : (s.clip.error ? "unavailable: " + s.clip.error : "loading…");
   $("#stats").innerHTML = `
     <div>Images indexed</div><div>${s.indexed}</div>
-    <div>Waiting</div><div>${s.queue}${s.scanning ? " (scanning…)" : ""}</div>
-    <div>Now indexing</div><div>${s.current ? esc(s.current) : "—"}</div>
-    <div>Errors</div><div>${s.errors}</div>
+    <div>Visual pass</div><div>${s.visual_todo ? s.visual_todo.toLocaleString() + " to go" : "done"}${s.scanning ? " (scanning…)" : ""}</div>
+    <div>Text (OCR) pass</div><div>${s.text_todo ? s.text_todo.toLocaleString() + " to go" : "done"}</div>
+    <div>Speed</div><div>${s.phase && s.rate ? s.rate + " images/s (" + s.phase + " pass)" : "idle"}</div>
+    <div>Skipped (unreadable)</div><div>${s.errors}</div>
     <div>OCR engine</div><div>${s.ocr === "vision" ? "Apple Vision" : s.ocr}</div>
-    <div>Visual model</div><div>${esc(clip)}</div>`;
+    <div>Visual model</div><div>${esc(clip)}${s.clip.model ? " · " + esc(s.clip.model) : ""}</div>`;
 }
 
 $("#folders").addEventListener("click", async (e) => {
@@ -89,7 +89,7 @@ async function addFolder(path) {
   try {
     const est = await api("GET", `/api/estimate?path=${encodeURIComponent(path)}&recursive=${$("#newRecursive").checked}`);
     const n = est.count.toLocaleString() + (est.capped ? "+" : "");
-    if (est.count > 2000 && !confirm(`${est.path} has ${n} images. Indexing them takes about ${Math.ceil(est.count / 5 / 60)} minutes. Add it?`)) return;
+    if (est.count > 2000 && !confirm(`${est.path} has ${n} images. They become searchable by content in about ${Math.ceil(est.count / 35 / 60)} min, with text search complete in about ${Math.ceil(est.count / 9 / 60)} min. Add it?`)) return;
     renderFolders((await api("POST", "/api/folders", { path, recursive: $("#newRecursive").checked })).folders);
     $("#newFolder").value = ""; $("#err").textContent = "";
   } catch (err) { $("#err").textContent = err.message; }

@@ -12,6 +12,7 @@
     <input id="q" type="search" placeholder="Search text in screenshots, or describe a picture (e.g. “receipt”, “a dog on a beach”)" autofocus autocomplete="off">
     <div class="spacer"></div>
     <a href="/settings" class="btn">Settings</a>
+    <a href="/setup" class="btn primary">Change folders</a>
   </header>
   <div class="status" id="status"></div>
   <div class="grid" id="grid"></div>
@@ -71,9 +72,12 @@ async function refreshStatus() {
   try {
     const s = await (await fetch("/api/status")).json();
     if (!s.setup_done) { location.href = "/setup"; return; }
-    const parts = [`${s.indexed} images indexed`];
+    const n = (x) => x.toLocaleString();
+    const eta = (todo) => s.rate ? ` (~${Math.max(1, Math.round(todo / s.rate / 60))} min)` : "";
+    const parts = [`${n(s.indexed)} images`];
     if (s.scanning) parts.push("scanning folders…");
-    if (s.queue) parts.push(`${s.queue} waiting to index`);
+    if (s.visual_todo) parts.push(`visual search: ${n(s.indexed - s.visual_todo)} of ${n(s.indexed)} ready` + (s.phase === "visual" ? eta(s.visual_todo) : ""));
+    else if (s.text_todo) parts.push(`text search: ${n(s.indexed - s.text_todo)} of ${n(s.indexed)} ready` + (s.phase === "text" ? eta(s.text_todo) : ""));
     if (!s.clip.loaded) parts.push(s.clip.error ? "visual search unavailable" : "loading visual model…");
     statusEl.textContent = parts.join(" · ");
   } catch { statusEl.textContent = "Server not reachable"; }

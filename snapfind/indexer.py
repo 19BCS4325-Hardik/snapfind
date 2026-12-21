@@ -1,27 +1,31 @@
-"""Indexer: scans folders and processes images (OCR + CLIP) on one background worker thread."""
+"""Indexer: registers files from the watched folders, then fills in the index in two passes.
+
+1. Visual pass (fast): worker processes decode a small copy of each image, the GPU embeds them
+   in batches. After this pass every image can be found by what it shows.
+2. Text pass: worker processes run OCR (on a copy shrunk to 1600 px), newest images first.
+
+What is left to do lives in the database (clip IS NULL / ocr_done = 0), so indexing resumes
+after a restart, and removing a folder simply deletes its rows.
+"""
 import logging
+import multiprocessing
 import os
-import queue
 import threading
 import time
-from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 
-from . import clip_model, config, db, ocr
-
-try:
-    import pillow_heif
-
-    pillow_heif.register_heif_opener()
-except Exception:  # HEIC support is optional
-    pass
+from . import clip_model, config, db, workers
 
 log = logging.getLogger("snapfind.indexer")
 
-BATCH = 8
-SETTLE_SECONDS = 1.0  # wait for files that were just written to finish
+VISUAL_BATCH = 64
+TEXT_BATCH = 32
+EMBED_BATCH = 32
+DEFAULT_WORKERS = max(2, min(8, os.cpu_count() or 2))  # decoding scales with cores; OCR levels off at ~4
 
 
 def file_state(path: str):
@@ -29,30 +33,9 @@ def file_state(path: str):
     return st.st_mtime, st.st_size, getattr(st, "st_birthtime", st.st_mtime)
 
 
-def _exif_date(img: Image.Image):
-    try:
-        exif = img.getexif()
-        raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)  # DateTimeOriginal, then DateTime
-        if raw:
-            return datetime.strptime(str(raw).strip("\x00"), "%Y:%m:%d %H:%M:%S").timestamp()
-    except Exception:
-        pass
-    return None
-
-
-def load_image(path: str) -> Image.Image:
-    img = Image.open(path)
-    img.seek(0)  # first frame of GIFs
-    img = ImageOps.exif_transpose(img)
-    if img.mode != "RGB":
-        if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            bg.paste(img, mask=img.split()[-1])
-            img = bg
-        else:
-            img = img.convert("RGB")
-    return img
+def load_image(path: str, max_side: int | None = None):
+    """RGB, upright copy of an image (used for thumbnails and tests)."""
+    return workers.open_image(path, max_side)[0]
 
 
 def iter_images(folder: str, recursive: bool = True):
@@ -88,62 +71,62 @@ def count_images(folder: str, recursive: bool = True, limit: int = 200_000) -> d
 
 
 class Indexer:
-    def __init__(self):
-        self.q: queue.Queue[tuple[str, bool]] = queue.Queue()  # (path, force)
-        self.pending: set[str] = set()
-        self._pending_lock = threading.Lock()
-        self.stats = {"indexed": 0, "skipped": 0, "errors": 0, "scanning": False, "current": None,
-                      "last_scan": None}
+    def __init__(self, num_workers: int = DEFAULT_WORKERS):
+        self.num_workers = num_workers
+        self.stats = {"errors": 0, "scanning": False, "phase": None, "last_scan": None, "rate": None}
+        self._pool = None
+        self._wake = threading.Event()
         self._stop = threading.Event()
-        self._scan_lock = threading.Lock()  # one folder scan at a time
-        self._thread = threading.Thread(target=self._run, name="snapfind-indexer", daemon=True)
+        self._scan_lock = threading.Lock()
+        self._batch_lock = threading.Lock()  # one batch at a time (worker thread or tests)
+        self._model_checked = False
+        self._thread = None
 
-    # ---- public API -------------------------------------------------------------
+    # ---- lifecycle ----------------------------------------------------------------
     def start(self):
-        if self._thread.is_alive():
+        if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        if self._thread.ident is not None:  # was started and stopped before
-            self._thread = threading.Thread(target=self._run, name="snapfind-indexer", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="snapfind-indexer", daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=10)
+        if self._pool:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
 
+    # ---- registering files ------------------------------------------------------------
     def enqueue(self, path: str, force: bool = False):
+        """Register one new or changed file (from the watcher) and wake the worker."""
         path = os.path.abspath(path)
-        with self._pending_lock:
-            if path in self.pending:
-                return
-            self.pending.add(path)
-        self.q.put((path, force))
+        if not config.is_watched(path):
+            return
+        try:
+            mtime, size, birth = file_state(path)
+        except OSError:
+            return
+        if db.register([(path, mtime, size, birth)], time.time(), force):
+            self._wake.set()
 
     def queue_size(self) -> int:
-        return len(self.pending)
+        p = db.progress()
+        return max(p["visual_todo"], p["text_todo"])
 
     def purge_unwatched(self) -> int:
-        """Drop queued files that are no longer in a watched folder (after a folder is removed)."""
+        """Delete index rows (done or not) that the folder settings no longer cover."""
         entries = config.folder_entries()
-        keep, dropped = [], 0
-        while True:
-            try:
-                item = self.q.get_nowait()
-            except queue.Empty:
-                break
-            if config.is_watched(item[0], entries):
-                keep.append(item)
-            else:
-                dropped += 1
-        with self._pending_lock:
-            self.pending = {p for p, _ in keep} | ({self.stats["current"]} if self.stats["current"] else set())
-        for item in keep:
-            self.q.put(item)
-        if dropped:
-            log.info("Dropped %d queued files outside the watched folders", dropped)
-        return dropped
+        gone = [p for p in db.all_paths() if not config.is_watched(p, entries)]
+        n = db.delete_paths(gone)
+        if n:
+            log.info("Removed %d images outside the watched folders", n)
+        return n
 
     def scan(self, entries=None, force: bool = False) -> dict:
-        """Walk folders, enqueue new/changed images, and drop index entries that should no longer be there.
+        """Walk folders, register new/changed images, and drop rows that should no longer be there.
 
         entries: list of {"path", "recursive"} to walk; default is every configured folder.
         """
@@ -155,25 +138,31 @@ class Indexer:
         self.stats["scanning"] = True
         try:
             known = db.all_paths()
-            seen, queued = set(), 0
+            seen, batch, queued = set(), [], 0
+            now = time.time()
             for entry in entries:
                 for path in iter_images(config.normalize_folder(entry["path"]), entry.get("recursive", True)):
                     seen.add(path)
                     try:
-                        mtime, size, _ = file_state(path)
+                        mtime, size, birth = file_state(path)
                     except OSError:
                         continue
                     if force or known.get(path) != (mtime, size):
-                        self.enqueue(path, force)
-                        queued += 1
-            # Remove entries whose file was deleted, or that the folder settings no longer cover.
+                        batch.append((path, mtime, size, birth))
+                    if len(batch) >= 1000:
+                        queued += db.register(batch, now, force)
+                        batch = []
+                        self._wake.set()
+            queued += db.register(batch, now, force)
+            # Drop rows whose file was deleted or that the folder settings no longer cover.
             # Check against *all* configured folders: a scan of one new folder must not drop the others.
             all_entries = config.folder_entries()
             gone = [p for p in known if p not in seen
                     and (not os.path.exists(p) or not config.is_watched(p, all_entries))]
             removed = db.delete_paths(gone)
             self.stats["last_scan"] = time.time()
-            log.info("Scan done: %d queued, %d removed, %d known", queued, removed, len(known))
+            log.info("Scan done: %d new or changed, %d removed, %d known before", queued, removed, len(known))
+            self._wake.set()
             return {"queued": queued, "removed": removed}
         finally:
             self.stats["scanning"] = False
@@ -181,81 +170,142 @@ class Indexer:
     def scan_async(self, entries=None, force=False):
         threading.Thread(target=self.scan, args=(entries, force), daemon=True).start()
 
-    def index_now(self, path: str) -> bool:
-        """Synchronously index one file (used by tests and the worker)."""
-        return self._process([(os.path.abspath(path), False)]) > 0
-
-    # ---- worker ---------------------------------------------------------------
+    # ---- processing -------------------------------------------------------------------
     def _run(self):
         while not self._stop.is_set():
             try:
-                first = self.q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            batch = [first]
-            while len(batch) < BATCH:
-                try:
-                    batch.append(self.q.get_nowait())
-                except queue.Empty:
-                    break
-            try:
-                self._process(batch)
+                done = self.run_once()
             except Exception:
-                log.exception("Batch failed")
-            finally:
-                with self._pending_lock:
-                    self.pending.difference_update(p for p, _ in batch)
+                log.exception("Indexing batch failed")
+                done = 0
+                time.sleep(2)
+            if not done:
+                self.stats["phase"] = None
+                self._wake.wait(timeout=5)
+                self._wake.clear()
 
-    def _process(self, batch) -> int:
-        items = []  # (path, mtime, size, taken, img, text)
-        entries = config.folder_entries()
-        for path, force in batch:
-            if not config.is_watched(path, entries):  # folder was removed or narrowed since queueing
-                if db.get_state(path):
-                    db.delete_paths([path])
-                continue
-            self.stats["current"] = path
-            try:
-                if not os.path.isfile(path):
-                    db.delete_paths([path])
-                    continue
-                mtime, size, birth = file_state(path)
-                if time.time() - mtime < SETTLE_SECONDS:  # file may still be being written
-                    time.sleep(SETTLE_SECONDS)
-                    mtime, size, birth = file_state(path)
-                if not force and db.get_state(path) == (mtime, size):
-                    self.stats["skipped"] += 1
-                    continue
-                if size > config.MAX_FILE_BYTES or size == 0:
-                    self.stats["skipped"] += 1
-                    continue
-                with Image.open(path) as raw:
-                    taken = _exif_date(raw) or birth
-                img = load_image(path)
-                if min(img.size) < config.MIN_SIDE_PX:
-                    self.stats["skipped"] += 1
-                    continue
-                text = ocr.recognize(img)
-                items.append((path, mtime, size, taken, img, text))
-            except Exception as e:
-                self.stats["errors"] += 1
-                log.warning("Could not read %s: %s", path, e)
-
-        if not items:
-            self.stats["current"] = None
+    def run_once(self) -> int:
+        """Process one batch: the visual pass first, then OCR. Returns how many images were handled."""
+        with self._batch_lock:
+            if clip_model.available():
+                self._check_model()
+                rows = db.todo_visual(VISUAL_BATCH)
+                if rows:
+                    return self._visual_batch(rows)
+            rows = db.todo_text(TEXT_BATCH)
+            if rows:
+                return self._text_batch(rows)
             return 0
-        vecs = clip_model.embed_images([it[4] for it in items])
-        now = time.time()
-        entries = config.folder_entries()  # folders may have changed while OCR was running
-        saved = 0
-        for i, (path, mtime, size, taken, img, text) in enumerate(items):
-            if not config.is_watched(path, entries):
-                continue
-            vec = vecs[i] if vecs is not None else None
-            db.upsert(path, mtime, size, taken, img.width, img.height, text, vec, Path(path).name, now)
-            self.stats["indexed"] += 1
-            saved += 1
-            log.info("Indexed %s (%d chars of text)", path, len(text))
-        self.stats["current"] = None
-        return saved
 
+    def run_until_idle(self) -> int:
+        total = 0
+        while n := self.run_once():
+            total += n
+        return total
+
+    def _check_model(self):
+        """If the embedding model changed since the vectors were made, recompute them all."""
+        if self._model_checked:
+            return
+        current, stored = clip_model.model_id(), db.get_meta("model")
+        if stored != current:
+            if stored is not None:
+                n = db.reset_vectors()
+                log.info("Model changed from %s to %s: re-embedding %d images", stored, current, n)
+            db.set_meta("model", current)
+        self._model_checked = True
+
+    def _visual_batch(self, rows) -> int:
+        self.stats["phase"] = "visual"
+        t = time.time()
+        side = clip_model.image_side()
+        results = self._map(workers.prepare_visual, [r["path"] for r in rows], side)
+        ok, failed = [], []
+        for row, res in zip(rows, results):
+            if "error" in res:
+                failed.append(row)
+            else:
+                ok.append((row, res))
+        self._handle_failures(failed, results=[r for r in results if "error" in r])
+        saved = []
+        for k in range(0, len(ok), EMBED_BATCH):
+            chunk = ok[k:k + EMBED_BATCH]
+            vecs = clip_model.embed_images([Image.frombytes("RGB", res["size"], res["pixels"]) for _, res in chunk])
+            if vecs is None:
+                return 0  # model unavailable; the text pass still runs
+            for (row, res), vec in zip(chunk, vecs):
+                saved.append((row["id"], row["mtime"], vec, res["width"], res["height"], res["taken"]))
+        n = db.save_visual(saved) if saved else 0
+        self._rate(len(rows), t)
+        log.info("Visual pass: %d images (%d failed) in %.1fs", n, len(failed), time.time() - t)
+        return len(rows)
+
+    def _text_batch(self, rows) -> int:
+        self.stats["phase"] = "text"
+        t = time.time()
+        results = self._map(workers.prepare_text, [r["path"] for r in rows])
+        saved, failed = [], []
+        for row, res in zip(rows, results):
+            if "error" in res and not os.path.exists(row["path"]):
+                failed.append(row)
+            else:  # unreadable for OCR but otherwise fine: keep it, just without text
+                saved.append((row["id"], row["mtime"], res.get("text", ""), Path(row["path"]).name))
+        self._handle_failures(failed)
+        n = db.save_text(saved)
+        self._rate(len(rows), t)
+        log.info("Text pass: %d images in %.1fs", n, time.time() - t)
+        return len(rows)
+
+    def _handle_failures(self, rows, results=()):
+        if not rows:
+            return
+        missing = [r["path"] for r in rows if not os.path.exists(r["path"])]
+        db.delete_paths(missing)
+        broken = [r["id"] for r in rows if os.path.exists(r["path"])]
+        db.mark_failed(broken)
+        self.stats["errors"] += len(broken)
+        for r in list(results)[:3]:
+            log.debug("Skipped: %s", r.get("error"))
+
+    def _rate(self, n, started):
+        dt = max(time.time() - started, 1e-6)
+        self.stats["rate"] = round(n / dt, 1)
+
+    # ---- worker processes ----------------------------------------------------------------
+    def _get_pool(self):
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(self.num_workers, mp_context=multiprocessing.get_context("spawn"),
+                                             initializer=workers.init_worker)
+        return self._pool
+
+    def _map(self, fn, paths, *args):
+        """Run fn(path, *args) for each path in the worker processes; one bad file can't stop the batch."""
+        if self.num_workers <= 0:
+            return [fn(p, *args) for p in paths]
+        try:
+            futures = [self._get_pool().submit(fn, p, *args) for p in paths]
+            return [self._result(f) for f in futures]
+        except BrokenProcessPool:
+            # A worker crashed (e.g. a corrupt file took down the decoder). Retry one at a time
+            # so only the file that crashes again is marked as failed.
+            log.warning("A worker process crashed; retrying this batch one file at a time")
+            self._pool = None
+            out = []
+            for p in paths:
+                try:
+                    out.append(self._get_pool().submit(fn, p, *args).result())
+                except BrokenProcessPool:
+                    self._pool = None
+                    out.append({"error": "crashed the decoder"})
+                except Exception as e:
+                    out.append({"error": f"{type(e).__name__}: {e}"})
+            return out
+
+    @staticmethod
+    def _result(future):
+        try:
+            return future.result()
+        except BrokenProcessPool:
+            raise
+        except Exception as e:  # e.g. a result that couldn't be sent back: skip that file only
+            return {"error": f"{type(e).__name__}: {e}"}

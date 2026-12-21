@@ -1,5 +1,10 @@
-"""CLIP (open_clip ViT-B-32) image and text embeddings, on Apple MPS when available, else CPU."""
+"""Image/text embedding model (open_clip), on Apple MPS when available, else CPU.
+
+Choose the model with SNAPFIND_MODEL="<architecture>:<pretrained tag>", e.g. "ViT-B-32:laion2b_s34b_b79k".
+Weights download once from Hugging Face and are cached in ~/.cache/huggingface.
+"""
 import logging
+import os
 import threading
 from functools import lru_cache
 
@@ -7,11 +12,15 @@ import numpy as np
 
 log = logging.getLogger("snapfind.clip")
 
-MODEL_NAME = "ViT-B-32"
-PRETRAINED = "laion2b_s34b_b79k"
+DEFAULT_MODEL = "ViT-B-32:laion2b_s34b_b79k"
+MODEL_NAME, PRETRAINED = os.environ.get("SNAPFIND_MODEL", DEFAULT_MODEL).split(":", 1)
 
 _lock = threading.Lock()
-_state = {"model": None, "preprocess": None, "tokenizer": None, "device": None, "error": None}
+_state = {"model": None, "preprocess": None, "tokenizer": None, "device": None, "error": None, "side": 224}
+
+
+def model_id() -> str:
+    return f"{MODEL_NAME}:{PRETRAINED}"
 
 
 def _load():
@@ -26,12 +35,13 @@ def _load():
 
             device = "mps" if torch.backends.mps.is_available() else "cpu"
             log.info("Loading CLIP %s (%s) on %s ...", MODEL_NAME, PRETRAINED, device)
-            model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED)
+            model, preprocess = _create(open_clip)
             model.eval().to(device)
+            size = getattr(model.visual, "image_size", 224)
+            _state["side"] = int(size[0] if isinstance(size, (tuple, list)) else size)
             _state.update(
                 model=model,
                 preprocess=preprocess,
-                tokenizer=open_clip.get_tokenizer(MODEL_NAME),
                 device=device,
             )
             log.info("CLIP ready on %s", device)
@@ -40,13 +50,39 @@ def _load():
             _state["error"] = str(e)
 
 
+def _create(open_clip):
+    """Load from the local Hugging Face cache without touching the network; download only if missing."""
+    import huggingface_hub.constants as hf
+
+    was = hf.HF_HUB_OFFLINE
+    try:
+        hf.HF_HUB_OFFLINE = True
+        model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED)
+        tokenizer = open_clip.get_tokenizer(MODEL_NAME)
+    except Exception:
+        log.info("Model not downloaded yet; fetching it from Hugging Face (one time)...")
+        hf.HF_HUB_OFFLINE = was
+        model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED)
+        tokenizer = open_clip.get_tokenizer(MODEL_NAME)
+    finally:
+        hf.HF_HUB_OFFLINE = was
+    _state["tokenizer"] = tokenizer
+    return model, preprocess
+
+
 def available() -> bool:
     _load()
     return _state["model"] is not None
 
 
 def status() -> dict:
-    return {"loaded": _state["model"] is not None, "device": _state["device"], "error": _state["error"]}
+    return {"loaded": _state["model"] is not None, "device": _state["device"], "error": _state["error"],
+            "model": model_id()}
+
+
+def image_side() -> int:
+    """Input resolution of the model (shorter side the image is resized to)."""
+    return _state["side"]
 
 
 def embed_images(images) -> np.ndarray | None:
