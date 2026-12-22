@@ -98,6 +98,14 @@ Tip: Downloads often holds code projects and datasets with thousands of images. 
 - **Settings** (top right) lets you add or remove folders, and turn **include subfolders** on or off for each one. When you remove a folder or narrow its scope, its queued work is dropped right away and its images leave the index. Settings also has **Scan for changes**, which only processes new or changed files, and **Re-index everything**.
 - With an empty search box, SnapFind shows the most recent images.
 
+## Search tips
+
+- **Looking for words in an image?** Type a word you remember from it, such as a name, a company or an error message. Images containing all of your words rank above images that contain only some of them.
+- **Looking for what an image shows?** Describe it in plain English: `sunset`, `a cat on a sofa`, `whiteboard with diagrams`. Short, concrete descriptions work better than long sentences.
+- **Unusual names are fine.** OCR often reads `1` as `l` or `0` as `O`, so a search for `micro1` also finds images where OCR read `microl`.
+- **Too many results?** Add another word. `receipt` finds every receipt; `receipt cafe` puts the café one first.
+- **Can't find a new screenshot?** Check the status line under the search box. A new image becomes searchable by what it shows first, and its text shortly after.
+
 ## Where data is stored
 
 Everything lives in `~/.snapfind/`:
