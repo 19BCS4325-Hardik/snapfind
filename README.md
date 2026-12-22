@@ -184,6 +184,8 @@ The constants are at the top of `snapfind/search.py` if you want to tune them.
 |---|---|
 | Safari says it can't connect to the server | SnapFind isn't running. Look at the Terminal window for the error, and keep that window open while you use SnapFind. |
 | `SnapFind needs Python 3.11 or newer` | Install Python 3.12 (see Requirements), then run `./run.sh` again. It rebuilds `.venv` by itself. |
+| `python3 --version` still says 3.9 after installing 3.12 | That's normal: macOS keeps its own Python, and the new one is called `python3.12`. `run.sh` finds it by itself. If `python3.12` says "command not found" in VS Code's terminal, quit VS Code with Cmd+Q and reopen it. |
+| python.org has no Mac installer for the newest 3.12 release | Newer 3.12 releases only get security fixes and ship as source code. Any 3.12 release that has a macOS installer works, or use `brew install python@3.12`. |
 | `TypeError: unsupported operand type(s) for \|` | `.venv` was made with Python 3.9. Run `rm -rf .venv` and then `./run.sh`. |
 | `Port 8000 is already in use` | SnapFind is already running in another window. Stop it, or run `./run.sh --port 8001` and open http://localhost:8001. |
 | `permission denied: ./run.sh` | Run `chmod +x run.sh` once, or start it with `sh run.sh`. |
