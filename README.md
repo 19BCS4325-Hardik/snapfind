@@ -14,7 +14,7 @@ cd snapfind
 
 Your browser opens at http://localhost:8000. Pick which folders to index, then search. You need Python 3.11 or newer (see [Requirements](#requirements)).
 
-## What it does
+## What it does:
 
 Search your Mac's screenshots and photos by the **text in them** or by **what they show**.
 Everything runs locally and for free: there are no API keys or cloud services, and nothing leaves your machine.
